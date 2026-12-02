@@ -259,6 +259,7 @@ tracer.TrackTool(raindrop.TrackToolOptions{
 ## Options
 
 - `WithWriteKey(string)`: Sets the Raindrop write key. When empty and no local Workshop URL resolves, the client becomes a no-op.
+- `WithWriteKeyFunc(WriteKeyFunc)`: Sets a function that returns the write key, called before each send. Use it for short-lived tokens such as Vercel Marketplace resource tokens (see [On Vercel](#on-vercel)). Concurrent sends share one call. If the function returns an error or an empty key, or takes longer than 10s, that send is dropped and a rate-limited warning names the error's type and code, never its message. After an HTTP 401 the function is called once more and the payload is resent if the key changed. The local Workshop mirror gets no key from it. It replaces any `WithWriteKey`.
 - `WithEndpoint(string)`: Overrides the base API endpoint. Defaults to `https://api.raindrop.ai/v1/`.
 - `WithProjectID(string)`: Scopes telemetry to a Raindrop project by attaching the `X-Raindrop-Project-Id` header to every outbound request. The value is trimmed and validated against `^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`. When unset, no header is sent and the backend routes events to the org's default project; an invalid value is ignored with a logged warning (no header is sent) so a misconfiguration never breaks ingestion.
 - `WithLocalWorkshopURL(string)`: Pins the local Workshop daemon URL, suppressing env vars and the auto-detect probe. Pass an empty string to revert to inherit-from-env behavior.
@@ -278,6 +279,45 @@ tracer.TrackTool(raindrop.TrackToolOptions{
 - `WithLogger(*slog.Logger)`: Uses a custom structured logger.
 - `WithAppGit(AppGitOptions)`: Configures application Git provenance and automatic discovery.
 - `WithAppGitDisabled()`: Disables client-level Git provenance enrichment.
+
+## On Vercel
+
+When Raindrop is installed from the Vercel Marketplace, a Go function on Vercel
+can authenticate with a short-lived resource token instead of a long-lived write
+key. The `vercel` package mints one for the Raindrop resource connected to the
+project, like `getIntegrationToken` from `@vercel/integrations`:
+
+```go
+// api/chat.go
+package handler
+
+import (
+	"context"
+	"net/http"
+
+	raindrop "github.com/raindrop-ai/go"
+	"github.com/raindrop-ai/go/vercel"
+)
+
+var client, _ = raindrop.New(raindrop.WithWriteKeyFunc(func(ctx context.Context) (string, error) {
+	return vercel.IntegrationToken(ctx, "raindrop")
+}))
+
+func Handler(w http.ResponseWriter, r *http.Request) {
+	vercel.ObserveRequest(r)
+	_ = client.TrackAI(r.Context(), raindrop.AIEvent{UserID: "user-123", Input: "hi", Output: "hello"})
+	_ = client.Flush(r.Context())
+}
+```
+
+Vercel mints the token with the deployment's OIDC token, which a function
+receives in each request's `x-vercel-oidc-token` header: call
+`vercel.ObserveRequest(r)` at the top of the handler, or wrap it with
+`vercel.Middleware`. Outside a request it reads `VERCEL_OIDC_TOKEN_FILE`, then
+`VERCEL_OIDC_TOKEN` (set by `vercel env pull` for local development). Tokens are
+cached in memory and refreshed before they expire. Failures return a
+`*vercel.TokenError` with Vercel's error code, such as `not_found` when no
+Raindrop resource is connected to the project and environment.
 
 ## Application Git provenance
 

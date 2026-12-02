@@ -63,11 +63,12 @@ func New(opts ...Option) (*Client, error) {
 	cfg.endpoint = formatEndpoint(cfg.endpoint)
 	cfg.projectID = normalizeProjectID(cfg.projectID, cfg.logger)
 	resolvedLocal := ResolveLocalWorkshopURL(cfg.localWorkshop, cfg.autoDetectLocal)
+	hasKey := cfg.writeKey != "" || cfg.writeKeyFunc != nil
 
 	client := &Client{
 		logger:            cfg.logger,
 		debug:             cfg.debug,
-		enabled:           cfg.writeKey != "" || resolvedLocal != "",
+		enabled:           hasKey || resolvedLocal != "",
 		serviceName:       cfg.serviceName,
 		version:           cfg.serviceVersion,
 		maxTextFieldChars: cfg.maxTextFieldChars,
@@ -94,9 +95,9 @@ func New(opts ...Option) (*Client, error) {
 	client.traces = newTraceBuffer(client, cfg.traceFlushInterval, cfg.traceBatchSize, cfg.traceQueueSize)
 
 	switch {
-	case cfg.writeKey == "" && resolvedLocal == "":
+	case !hasKey && resolvedLocal == "":
 		client.debugLog("writeKey not provided and no local Workshop URL resolved; telemetry shipping is disabled")
-	case cfg.writeKey == "":
+	case !hasKey:
 		client.debugLog("writeKey not provided; shipping locally only", "local_workshop_url", resolvedLocal)
 	case resolvedLocal != "":
 		client.debugLog("dual-shipping cloud + local Workshop", "local_workshop_url", resolvedLocal)
