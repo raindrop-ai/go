@@ -8,16 +8,18 @@
 //		return vercel.IntegrationToken(ctx, "raindrop")
 //	}))
 //
-// Vercel mints the token with the deployment's OIDC token, which a Vercel
-// Function receives in each request's x-vercel-oidc-token header. Wrap your
-// handler with Middleware, or call ObserveRequest at the top of it, so
-// IntegrationToken can use it. Without one, it reads the file named by
-// VERCEL_OIDC_TOKEN_FILE, then VERCEL_OIDC_TOKEN (set by `vercel env pull`
-// for local development).
+// Vercel mints the token with the deployment's OIDC token. A Vercel Function
+// receives it in each request's x-vercel-oidc-token header: wrap the handler
+// with Middleware, or call ObserveRequest at its top, and flush with the
+// request's context. IntegrationToken looks for the OIDC token on ctx first,
+// then in the file named by VERCEL_OIDC_TOKEN_FILE (read on every mint), then
+// in VERCEL_OIDC_TOKEN (set by `vercel env pull` for local development), and
+// last uses the newest one ObserveRequest saw, for sends outside a request.
 package vercel
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -27,6 +29,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/raindrop-ai/go/internal/keyctx"
 )
 
 const (
@@ -47,22 +51,31 @@ const (
 	oidcHeader = "x-vercel-oidc-token"
 )
 
-// TokenError is a failed mint, with Vercel's error code when it gave one.
-// Codes include not_found (no resource with that alias or id is connected to
-// this project and environment), forbidden (the OIDC token is not a
-// deployment's), invalid_resource, invalid_role, ambiguous_resource and
-// resource_oidc_not_enabled. request_failed means Vercel gave no code, and
-// missing_oidc_token means there was no OIDC token to mint with.
+// TokenError is a failed mint. Code is Vercel's error code when it gave one:
+// not_found (no resource with that alias or id is connected to this project
+// and environment), forbidden (the OIDC token is not a deployment's),
+// invalid_resource, invalid_role, ambiguous_resource or
+// resource_oidc_not_enabled. request_failed means Vercel gave no code or the
+// request itself failed (Err is set then). missing_oidc_token and
+// expired_oidc_token mean there was no usable OIDC token to mint with.
 type TokenError struct {
-	// Status is the HTTP status, or 0 when no request was made.
+	// Status is the HTTP status, or 0 when there was no answer.
 	Status  int
 	Code    string
 	Message string
+	// Err is the transport error when the request got no answer.
+	Err error
 }
 
 func (e *TokenError) Error() string {
-	return fmt.Sprintf("vercel: integration token: %s: %s", e.Code, e.Message)
+	msg := fmt.Sprintf("vercel: integration token: %s: %s", e.Code, e.Message)
+	if e.Err != nil {
+		msg += ": " + e.Err.Error()
+	}
+	return msg
 }
+
+func (e *TokenError) Unwrap() error { return e.Err }
 
 // ErrorCode returns Code.
 func (e *TokenError) ErrorCode() string { return e.Code }
@@ -96,25 +109,32 @@ func WithVercelToken(token string) Option {
 // such as "raindrop", alias/PREFIX for a connection with an environment
 // variable prefix, or a resource id.
 //
-// Tokens are cached in memory per resource. Within two minutes of expiry the
-// cached token is returned while a new one is minted in the background;
-// within one minute the call waits for a new one. Concurrent calls share one
-// request, and failures are not cached. ctx bounds only this caller's wait.
+// Tokens are cached in memory per resource, role, team and WithVercelToken
+// value. Within two minutes of expiry the cached token is returned while a
+// new one is minted in the background; within one minute the call waits for
+// a new one. Concurrent calls share one request, and failures are not
+// cached. When ctx says the previous token was rejected (raindrop.KeyRejected),
+// a new one is minted. ctx bounds only this caller's wait.
 func IntegrationToken(ctx context.Context, resource string, opts ...Option) (string, error) {
 	return defaultMinter.token(ctx, resource, opts...)
 }
 
-// ObserveRequest records the deployment's OIDC token from a Vercel Function
-// request, for IntegrationToken to mint with.
-func ObserveRequest(r *http.Request) { defaultMinter.observe(r) }
+// ObserveRequest returns r with the deployment's OIDC token from its
+// x-vercel-oidc-token header on its context, and remembers the token for
+// mints outside a request. Pass the returned request's context to the
+// client's sends and Flush:
+//
+//	r = vercel.ObserveRequest(r)
+func ObserveRequest(r *http.Request) *http.Request { return defaultMinter.observe(r) }
 
 // Middleware calls ObserveRequest for each request before next.
 func Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ObserveRequest(r)
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(w, ObserveRequest(r))
 	})
 }
+
+type oidcKey struct{}
 
 var defaultMinter = newMinter(apiBaseURL, &http.Client{Timeout: mintTimeout})
 
@@ -145,34 +165,76 @@ func newMinter(baseURL string, client *http.Client) *minter {
 	return &minter{baseURL: baseURL, client: client, now: time.Now, cache: make(map[string]*entry)}
 }
 
-func (m *minter) observe(r *http.Request) {
+func (m *minter) observe(r *http.Request) *http.Request {
 	if r == nil {
-		return
+		return nil
 	}
 	token := strings.TrimSpace(r.Header.Get(oidcHeader))
 	if token == "" {
-		return
+		return r
 	}
 	m.mu.Lock()
 	m.observed = token
 	m.mu.Unlock()
+	return r.WithContext(context.WithValue(r.Context(), oidcKey{}, token))
 }
 
-func (m *minter) oidcToken() string {
+// oidcToken finds the token to mint with, in the order the package doc gives.
+func (m *minter) oidcToken(ctx context.Context) (string, error) {
+	if token, _ := ctx.Value(oidcKey{}).(string); token != "" {
+		return token, nil
+	}
+	if path := os.Getenv("VERCEL_OIDC_TOKEN_FILE"); path != "" {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return "", &TokenError{Code: "missing_oidc_token", Message: "cannot read the file VERCEL_OIDC_TOKEN_FILE names", Err: err}
+		}
+		token := strings.TrimSpace(string(data))
+		if token == "" {
+			return "", &TokenError{Code: "missing_oidc_token", Message: "the file VERCEL_OIDC_TOKEN_FILE names is empty"}
+		}
+		return m.unexpired(token)
+	}
+	if token := strings.TrimSpace(os.Getenv("VERCEL_OIDC_TOKEN")); token != "" {
+		return m.unexpired(token)
+	}
 	m.mu.Lock()
 	observed := m.observed
 	m.mu.Unlock()
 	if observed != "" {
-		return observed
+		return m.unexpired(observed)
 	}
-	if path := os.Getenv("VERCEL_OIDC_TOKEN_FILE"); path != "" {
-		if data, err := os.ReadFile(path); err == nil {
-			if token := strings.TrimSpace(string(data)); token != "" {
-				return token
-			}
-		}
+	return "", &TokenError{
+		Code:    "missing_oidc_token",
+		Message: "no " + oidcHeader + " header on ctx or seen by ObserveRequest, and VERCEL_OIDC_TOKEN is unset",
 	}
-	return strings.TrimSpace(os.Getenv("VERCEL_OIDC_TOKEN"))
+}
+
+// unexpired returns token unless its exp claim has passed. A token whose
+// claims can't be read is passed on for Vercel to judge.
+func (m *minter) unexpired(token string) (string, error) {
+	if exp, ok := expiry(token); ok && !m.now().Before(exp) {
+		return "", &TokenError{Code: "expired_oidc_token", Message: "the OIDC token has expired"}
+	}
+	return token, nil
+}
+
+func expiry(token string) (time.Time, bool) {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return time.Time{}, false
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(parts[1], "="))
+	if err != nil {
+		return time.Time{}, false
+	}
+	var claims struct {
+		Exp float64 `json:"exp"`
+	}
+	if json.Unmarshal(payload, &claims) != nil || claims.Exp <= 0 {
+		return time.Time{}, false
+	}
+	return time.Unix(int64(claims.Exp), 0), true
 }
 
 func (m *minter) token(ctx context.Context, resource string, opts ...Option) (string, error) {
@@ -186,7 +248,7 @@ func (m *minter) token(ctx context.Context, resource string, opts ...Option) (st
 		}
 	}
 
-	endpoint := m.baseURL + "/integrations/resources/" + url.PathEscape(resource) + "/token"
+	endpoint := m.baseURL + "/integrations/resources/" + encodeURIComponent(resource) + "/token"
 	query := url.Values{}
 	if o.role != "" {
 		query.Set("role", o.role)
@@ -202,27 +264,30 @@ func (m *minter) token(ctx context.Context, resource string, opts ...Option) (st
 		key += " " + o.vercelToken
 	}
 
+	// The caller's ctx is read for its OIDC token only; the mint itself runs
+	// detached from it.
+	callerCtx := ctx
 	mint := func(ctx context.Context) (minted, error) {
 		bearer := o.vercelToken
 		if bearer == "" {
-			bearer = m.oidcToken()
-		}
-		if bearer == "" {
-			return minted{}, &TokenError{
-				Code:    "missing_oidc_token",
-				Message: "no " + oidcHeader + " header seen yet (use vercel.Middleware) and VERCEL_OIDC_TOKEN is unset",
+			var err error
+			if bearer, err = m.oidcToken(callerCtx); err != nil {
+				return minted{}, err
 			}
 		}
 		return m.post(ctx, endpoint, bearer)
 	}
-	return m.cached(ctx, key, mint)
+	return m.cached(ctx, key, keyctx.Rejected(ctx), mint)
 }
 
-func (m *minter) cached(ctx context.Context, key string, mint func(context.Context) (minted, error)) (string, error) {
+func (m *minter) cached(ctx context.Context, key string, rejected bool, mint func(context.Context) (minted, error)) (string, error) {
 	m.mu.Lock()
 	if e := m.cache[key]; e != nil {
 		select {
 		case <-e.done:
+			if rejected {
+				break
+			}
 			remaining := e.expiresAt.Sub(m.now())
 			if remaining > backgroundRefreshBeforeExpiry {
 				m.mu.Unlock()
@@ -258,7 +323,7 @@ func (m *minter) start(key string, mint func(context.Context) (minted, error), p
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), mintTimeout)
 		defer cancel()
-		result, err := mint(ctx)
+		result, err := safeMint(ctx, mint)
 
 		m.mu.Lock()
 		defer m.mu.Unlock()
@@ -279,6 +344,17 @@ func (m *minter) start(key string, mint func(context.Context) (minted, error), p
 		close(e.done)
 	}()
 	return e
+}
+
+// safeMint turns a panic into an error, so waiting callers and a background
+// refresh are never left hanging. The panic value is not kept.
+func safeMint(ctx context.Context, mint func(context.Context) (minted, error)) (result minted, err error) {
+	defer func() {
+		if recover() != nil {
+			result, err = minted{}, &TokenError{Code: "request_failed", Message: "minting panicked"}
+		}
+	}()
+	return mint(ctx)
 }
 
 func wait(ctx context.Context, e *entry) (string, error) {
@@ -302,7 +378,7 @@ func (m *minter) post(ctx context.Context, endpoint, bearer string) (minted, err
 
 	resp, err := m.client.Do(req)
 	if err != nil {
-		return minted{}, fmt.Errorf("vercel: integration token request failed: %w", err)
+		return minted{}, &TokenError{Code: "request_failed", Message: "the request got no answer", Err: err}
 	}
 	defer func() { _ = resp.Body.Close() }()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize))
@@ -349,4 +425,22 @@ func tokenError(status int, body []byte) *TokenError {
 		return &TokenError{Status: status, Code: code, Message: message}
 	}
 	return &TokenError{Status: status, Code: "request_failed", Message: fallback}
+}
+
+// encodeURIComponent escapes s the way JavaScript's encodeURIComponent does,
+// so a resource maps to the same URL as in @vercel/integrations.
+func encodeURIComponent(s string) string {
+	const hex = "0123456789ABCDEF"
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || ('0' <= c && c <= '9') || strings.IndexByte("-_.!~*'()", c) >= 0 {
+			b.WriteByte(c)
+			continue
+		}
+		b.WriteByte('%')
+		b.WriteByte(hex[c>>4])
+		b.WriteByte(hex[c&15])
+	}
+	return b.String()
 }

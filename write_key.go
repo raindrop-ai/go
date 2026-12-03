@@ -7,13 +7,23 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/raindrop-ai/go/internal/keyctx"
 )
 
 // WriteKeyFunc returns the write key for one send. The SDK calls it before
 // each send and keeps nothing it returns, so it suits short-lived tokens that
 // the function caches and refreshes itself, such as Vercel Marketplace
-// resource tokens from vercel.IntegrationToken.
+// resource tokens from vercel.IntegrationToken. ctx carries the values of the
+// send's context (not its cancellation) and ends after 10 seconds.
 type WriteKeyFunc func(ctx context.Context) (string, error)
+
+// KeyRejected reports whether ctx is a WriteKeyFunc call made because ingest
+// answered HTTP 401 to the key the function returned before. A function that
+// caches keys should return a fresh one.
+func KeyRejected(ctx context.Context) bool {
+	return keyctx.Rejected(ctx)
+}
 
 // writeKeyFuncTimeout is the longest one call to a WriteKeyFunc may take
 // before the sends waiting on it give up on it.
@@ -27,6 +37,7 @@ var knownKeyErrorCodes = map[string]bool{
 	"forbidden":                 true,
 	"invalid_resource":          true,
 	"invalid_role":              true,
+	"expired_oidc_token":        true,
 	"missing_oidc_token":        true,
 	"not_found":                 true,
 	"request_failed":            true,
@@ -83,7 +94,7 @@ func (s *writeKeySource) resolve(ctx context.Context) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", &unsentError{cause: err}
 	}
-	call := s.shared()
+	call := s.shared(ctx)
 	select {
 	case <-call.done:
 	case <-ctx.Done():
@@ -95,7 +106,7 @@ func (s *writeKeySource) resolve(ctx context.Context) (string, error) {
 	return call.result.key, nil
 }
 
-func (s *writeKeySource) shared() *keyCall {
+func (s *writeKeySource) shared(ctx context.Context) *keyCall {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.running != nil {
@@ -103,14 +114,15 @@ func (s *writeKeySource) shared() *keyCall {
 	}
 	call := &keyCall{done: make(chan struct{})}
 	s.running = call
-	go s.run(call)
+	go s.run(ctx, call)
 	return call
 }
 
-// run calls the function once, detached from any one send's context so a
-// send that gives up does not fail the others waiting on the same call.
-func (s *writeKeySource) run(call *keyCall) {
-	ctx, cancel := context.WithTimeout(context.Background(), s.timeout)
+// run calls the function once with the values of the first waiting send's
+// context but not its cancellation, so a send that gives up does not fail
+// the others waiting on the same call.
+func (s *writeKeySource) run(parent context.Context, call *keyCall) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), s.timeout)
 	defer cancel()
 
 	answer := make(chan keyResult, 1)
@@ -118,17 +130,26 @@ func (s *writeKeySource) run(call *keyCall) {
 		answer <- callWriteKeyFunc(ctx, s.fn)
 	}()
 	select {
-	case call.result = <-answer:
+	case result := <-answer:
+		s.release(call)
+		call.result = result
+		close(call.done)
 	case <-ctx.Done():
 		call.result = keyResult{failure: fmt.Sprintf("did not return within %s", s.timeout)}
+		close(call.done)
+		// Hold the slot until the function returns: sends meanwhile join
+		// this failed call instead of each starting another stuck one.
+		<-answer
+		s.release(call)
 	}
+}
 
+func (s *writeKeySource) release(call *keyCall) {
 	s.mu.Lock()
 	if s.running == call {
 		s.running = nil
 	}
 	s.mu.Unlock()
-	close(call.done)
 }
 
 func callWriteKeyFunc(ctx context.Context, fn WriteKeyFunc) (result keyResult) {

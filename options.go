@@ -107,11 +107,13 @@ func WithWriteKey(writeKey string) Option {
 // WithWriteKeyFunc sets a function that returns the write key, called before
 // each send. Use it for short-lived tokens, such as a Vercel Marketplace
 // resource token from vercel.IntegrationToken. Concurrent sends share one
-// call. When the function returns an error or an empty key, or runs past 10
-// seconds, that send is dropped and a rate-limited warning names the error's
-// type and code, never its message. After an HTTP 401 the function is called
-// once more and the payload resent if the key changed. The local Workshop
-// mirror gets no key from it. It replaces any WithWriteKey; nil is ignored.
+// call. When the function returns an error or an empty key, returns a key an
+// HTTP header cannot carry, panics, or runs past 10 seconds, that send is
+// dropped and a rate-limited warning names the error's type and code, never
+// its message. After an HTTP 401 the function is called once more, with
+// KeyRejected(ctx) true, and the payload resent if the key changed. The local
+// Workshop mirror gets no key from it. It replaces any WithWriteKey; nil is
+// ignored.
 func WithWriteKeyFunc(fn WriteKeyFunc) Option {
 	return func(cfg *config) error {
 		if fn == nil {

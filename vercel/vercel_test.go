@@ -2,16 +2,20 @@ package vercel
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/raindrop-ai/go/internal/keyctx"
 )
 
 type fakeClock struct {
@@ -216,15 +220,33 @@ func TestErrorWithoutAnAPIErrorBody(t *testing.T) {
 	}
 }
 
+func jwtWithExp(exp time.Time) string {
+	payload := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"exp":%d}`, exp.Unix())))
+	return "eyJhbGciOiJSUzI1NiJ9." + payload + ".sig"
+}
+
 func TestOIDCTokenSources(t *testing.T) {
-	m, _, seen := mintServer(t, func(n int, w http.ResponseWriter) { okToken(w, "rt", 900) })
+	m, clock, seen := mintServer(t, func(n int, w http.ResponseWriter) { okToken(w, "rt", 900) })
 	ctx := context.Background()
+	lastAuth := func() string { s := seen(); return s[len(s)-1].auth }
 
 	t.Setenv("VERCEL_OIDC_TOKEN", "")
-	_, err := m.token(ctx, "raindrop")
+	_, err := m.token(ctx, "a")
 	var tokenErr *TokenError
 	if !errors.As(err, &tokenErr) || tokenErr.Code != "missing_oidc_token" || len(seen()) != 0 {
 		t.Fatalf("want missing_oidc_token without a request, got %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("X-Vercel-Oidc-Token", "oidc-request")
+	observed := m.observe(req)
+	if _, err := m.token(context.Background(), "b"); err != nil || lastAuth() != "Bearer oidc-request" {
+		t.Fatalf("outside a request the newest observed token is used, got %v", err)
+	}
+
+	t.Setenv("VERCEL_OIDC_TOKEN", "oidc-env")
+	if _, err := m.token(ctx, "c"); err != nil || lastAuth() != "Bearer oidc-env" {
+		t.Fatalf("the env token comes before the observed one, got %v", err)
 	}
 
 	file := filepath.Join(t.TempDir(), "oidc")
@@ -232,19 +254,100 @@ func TestOIDCTokenSources(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("VERCEL_OIDC_TOKEN_FILE", file)
-	if _, err := m.token(ctx, "a"); err != nil || seen()[0].auth != "Bearer oidc-file" {
-		t.Fatalf("want the token file, got %v %#v", err, seen())
+	if _, err := m.token(ctx, "d"); err != nil || lastAuth() != "Bearer oidc-file" {
+		t.Fatalf("the token file comes before the env token, got %v", err)
 	}
 
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	req.Header.Set("X-Vercel-Oidc-Token", "oidc-request")
-	m.observe(req)
-	if _, err := m.token(ctx, "b"); err != nil || seen()[1].auth != "Bearer oidc-request" {
-		t.Fatalf("want the observed request token first, got %v %#v", err, seen())
+	if _, err := m.token(observed.Context(), "e"); err != nil || lastAuth() != "Bearer oidc-request" {
+		t.Fatalf("the request's own token comes first, got %v", err)
 	}
 
-	if _, err := m.token(ctx, "b", WithVercelToken("explicit")); err != nil || seen()[2].auth != "Bearer explicit" {
-		t.Fatalf("WithVercelToken should win and be cached apart, got %v %#v", err, seen())
+	if _, err := m.token(ctx, "f", WithVercelToken("explicit")); err != nil || lastAuth() != "Bearer explicit" {
+		t.Fatalf("WithVercelToken should win, got %v", err)
+	}
+
+	if err := os.WriteFile(file, []byte(" \n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before := len(seen())
+	if _, err := m.token(ctx, "g"); !errors.As(err, &tokenErr) || tokenErr.Code != "missing_oidc_token" || len(seen()) != before {
+		t.Fatalf("an empty token file is an error, not a fall-through to the env token: %v", err)
+	}
+
+	t.Setenv("VERCEL_OIDC_TOKEN_FILE", "")
+	t.Setenv("VERCEL_OIDC_TOKEN", jwtWithExp(clock.Now().Add(-time.Second)))
+	if _, err := m.token(ctx, "h"); !errors.As(err, &tokenErr) || tokenErr.Code != "expired_oidc_token" {
+		t.Fatalf("want expired_oidc_token, got %v", err)
+	}
+	t.Setenv("VERCEL_OIDC_TOKEN", jwtWithExp(clock.Now().Add(time.Hour)))
+	if _, err := m.token(ctx, "i"); err != nil {
+		t.Fatalf("an unexpired JWT should be used: %v", err)
+	}
+}
+
+func TestRejectedTokenForcesANewMint(t *testing.T) {
+	m, _, seen := mintServer(t, func(n int, w http.ResponseWriter) { okToken(w, fmt.Sprintf("rt_%d", n), 900) })
+	ctx := context.Background()
+	if token, _ := m.token(ctx, "raindrop"); token != "rt_1" {
+		t.Fatalf("got %q", token)
+	}
+	token, err := m.token(keyctx.WithRejected(ctx), "raindrop")
+	if err != nil || token != "rt_2" || len(seen()) != 2 {
+		t.Fatalf("a rejected token should be replaced right away, got %q %v", token, err)
+	}
+	if token, _ := m.token(ctx, "raindrop"); token != "rt_2" {
+		t.Fatalf("the new token should be cached, got %q", token)
+	}
+}
+
+type panicOnce struct {
+	panicked atomic.Bool
+	next     http.RoundTripper
+}
+
+func (p *panicOnce) RoundTrip(r *http.Request) (*http.Response, error) {
+	if p.panicked.CompareAndSwap(false, true) {
+		panic("SECRET in a panic")
+	}
+	return p.next.RoundTrip(r)
+}
+
+func TestAPanickingMintDoesNotWedgeTheCache(t *testing.T) {
+	m, _, _ := mintServer(t, func(n int, w http.ResponseWriter) { okToken(w, "rt_ok", 900) })
+	m.client = &http.Client{Transport: &panicOnce{next: http.DefaultTransport}}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, err := m.token(ctx, "raindrop")
+	var tokenErr *TokenError
+	if !errors.As(err, &tokenErr) || tokenErr.Code != "request_failed" || strings.Contains(err.Error(), "SECRET") {
+		t.Fatalf("want a request_failed error without the panic value, got %v", err)
+	}
+	if token, err := m.token(ctx, "raindrop"); err != nil || token != "rt_ok" {
+		t.Fatalf("the next call should mint again, got %q %v", token, err)
+	}
+}
+
+func TestTransportFailureIsATokenError(t *testing.T) {
+	m := newMinter("http://127.0.0.1:1/v1", &http.Client{Timeout: time.Second})
+	_, err := m.token(context.Background(), "raindrop", WithVercelToken("x"))
+	var tokenErr *TokenError
+	if !errors.As(err, &tokenErr) || tokenErr.Code != "request_failed" || tokenErr.Err == nil || tokenErr.Status != 0 {
+		t.Fatalf("got %#v", err)
+	}
+}
+
+func TestEncodeURIComponentMatchesJavaScript(t *testing.T) {
+	cases := map[string]string{
+		"raindrop":         "raindrop",
+		"raindrop/STAGING": "raindrop%2FSTAGING",
+		"a b+c=d&e:f@g$h":  "a%20b%2Bc%3Dd%26e%3Af%40g%24h",
+		"-_.!~*'()":        "-_.!~*'()",
+		"é":                "%C3%A9",
+	}
+	for in, want := range cases {
+		if got := encodeURIComponent(in); got != want {
+			t.Fatalf("encodeURIComponent(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
 
@@ -252,14 +355,22 @@ func TestMiddlewareObservesTheRequestToken(t *testing.T) {
 	saved := defaultMinter
 	defaultMinter = newMinter("http://unused", http.DefaultClient)
 	defer func() { defaultMinter = saved }()
+	t.Setenv("VERCEL_OIDC_TOKEN", "")
+	t.Setenv("VERCEL_OIDC_TOKEN_FILE", "")
 
-	var called bool
-	handler := Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true }))
+	var inner context.Context
+	handler := Middleware(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { inner = r.Context() }))
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req.Header.Set("x-vercel-oidc-token", " oidc-mw ")
 	handler.ServeHTTP(httptest.NewRecorder(), req)
-	if !called || defaultMinter.oidcToken() != "oidc-mw" {
-		t.Fatalf("middleware should record the token and call next")
+	if inner == nil {
+		t.Fatalf("next was not called")
+	}
+	if token, err := defaultMinter.oidcToken(inner); err != nil || token != "oidc-mw" {
+		t.Fatalf("the request context should carry the token, got %q %v", token, err)
+	}
+	if token, err := defaultMinter.oidcToken(context.Background()); err != nil || token != "oidc-mw" {
+		t.Fatalf("the token should be remembered for sends outside the request, got %q %v", token, err)
 	}
 }
 

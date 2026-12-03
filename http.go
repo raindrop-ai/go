@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/raindrop-ai/go/internal/keyctx"
 )
 
 // Outbound HTTP bounds: telemetry must never wedge the host app. Every
@@ -209,11 +211,12 @@ func (c *retryingHTTPClient) postJSON(ctx context.Context, path string, body any
 			// A key function's token may have been revoked or expired:
 			// ask once more and resend with a different key.
 			refreshed = true
-			fresh, keyErr := c.keys.resolve(ctx)
-			if keyErr != nil && isUnsent(keyErr) {
+			fresh, keyErr := c.keys.resolve(keyctx.WithRejected(ctx))
+			if keyErr != nil {
+				c.warnKeyFailure(keyErr)
 				return keyErr
 			}
-			if keyErr == nil && fresh != key {
+			if fresh != key {
 				c.debugLog("HTTP 401; resending with a new key from the write key function", "route", path)
 				key = fresh
 				lastErr = nil

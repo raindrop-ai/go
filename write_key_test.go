@@ -132,10 +132,15 @@ func TestWriteKeyFuncResendsOnceAfter401WithANewKey(t *testing.T) {
 	defer server.Close()
 
 	var calls atomic.Int32
-	client := newTestClient(t, server.URL+"/", WithWriteKeyFunc(func(context.Context) (string, error) {
+	var rejectedOnSecond atomic.Bool
+	client := newTestClient(t, server.URL+"/", WithWriteKeyFunc(func(ctx context.Context) (string, error) {
 		if calls.Add(1) == 1 {
+			if KeyRejected(ctx) {
+				t.Errorf("the first call must not say the key was rejected")
+			}
 			return "tok_old", nil
 		}
+		rejectedOnSecond.Store(KeyRejected(ctx))
 		return "tok_new", nil
 	}))
 	defer func() { _ = client.Close() }()
@@ -151,6 +156,91 @@ func TestWriteKeyFuncResendsOnceAfter401WithANewKey(t *testing.T) {
 	if len(records) != 2 || records[0].auth != "Bearer tok_old" || records[1].auth != "Bearer tok_new" {
 		t.Fatalf("want one 401 then one resend with the new key, got %#v", records)
 	}
+	if !rejectedOnSecond.Load() {
+		t.Fatalf("the call after a 401 should see KeyRejected(ctx)")
+	}
+}
+
+func TestWriteKeyFuncFailingAfter401IsWarnedAndDropped(t *testing.T) {
+	server, snapshot := newAuthRecordingServer(t, func(string) int { return http.StatusUnauthorized })
+	defer server.Close()
+
+	var logs bytes.Buffer
+	var calls atomic.Int32
+	client := newTestClient(t, server.URL+"/",
+		WithLogger(slog.New(slog.NewTextHandler(&logs, nil))),
+		WithWriteKeyFunc(func(context.Context) (string, error) {
+			if calls.Add(1) == 1 {
+				return "tok_old", nil
+			}
+			return "", codedTestError{}
+		}),
+	)
+	defer func() { _ = client.Close() }()
+
+	ctx := context.Background()
+	if err := client.Identify(ctx, User{UserID: "u"}); err != nil {
+		t.Fatalf("identify: %v", err)
+	}
+	_ = client.Flush(ctx)
+	if got := len(snapshot()); got != 1 {
+		t.Fatalf("want only the first request, got %d", got)
+	}
+	if out := logs.String(); !strings.Contains(out, "not_found") || strings.Contains(out, "SECRET") {
+		t.Fatalf("the failed refresh should be warned about without its message: %s", out)
+	}
+}
+
+type ctxValueKey struct{}
+
+func TestWriteKeyFuncGetsTheSendContextValuesButNotItsCancellation(t *testing.T) {
+	var gotValue atomic.Value
+	var gotDeadline atomic.Bool
+	source := newWriteKeySource("", func(ctx context.Context) (string, error) {
+		gotValue.Store(ctx.Value(ctxValueKey{}))
+		_, ok := ctx.Deadline()
+		gotDeadline.Store(ok)
+		return "tok", nil
+	})
+	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), ctxValueKey{}, "from-send"))
+	defer cancel()
+	if _, err := source.resolve(ctx); err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if gotValue.Load() != "from-send" || !gotDeadline.Load() {
+		t.Fatalf("want the send's values and the 10s deadline, got %v %v", gotValue.Load(), gotDeadline.Load())
+	}
+}
+
+func TestAStuckWriteKeyFuncDoesNotStartACallPerSend(t *testing.T) {
+	release := make(chan struct{})
+	var calls atomic.Int32
+	source := newWriteKeySource("", func(context.Context) (string, error) {
+		calls.Add(1)
+		<-release
+		return "tok", nil
+	})
+	source.timeout = 20 * time.Millisecond
+	for i := 0; i < 3; i++ {
+		if _, err := source.resolve(context.Background()); err == nil || !strings.Contains(err.Error(), "did not return within") {
+			t.Fatalf("send %d: want a timeout, got %v", i, err)
+		}
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("while the function is stuck, sends must not start new calls; got %d", got)
+	}
+	close(release)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if key, err := source.resolve(context.Background()); err == nil && key == "tok" {
+			if got := calls.Load(); got != 2 {
+				t.Fatalf("once it returns, the next send calls again; got %d calls", got)
+			}
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("the function was never called again after it returned")
 }
 
 func TestWriteKeyFuncSameKeyAfter401IsNotResent(t *testing.T) {
