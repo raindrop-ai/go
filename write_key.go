@@ -15,7 +15,8 @@ import (
 // each send and keeps nothing it returns, so it suits short-lived tokens that
 // the function caches and refreshes itself, such as Vercel Marketplace
 // resource tokens from vercel.IntegrationToken. ctx carries the values of the
-// send's context (not its cancellation) and ends after 10 seconds.
+// send's context (not its cancellation) and ends after 10 seconds. It must be
+// safe for concurrent use: a call after an HTTP 401 can overlap another.
 type WriteKeyFunc func(ctx context.Context) (string, error)
 
 // KeyRejected reports whether ctx is a WriteKeyFunc call made because ingest
@@ -60,13 +61,15 @@ type keyResult struct {
 }
 
 type keyCall struct {
-	done   chan struct{}
-	result keyResult
+	done     chan struct{}
+	result   keyResult
+	rejected bool
 }
 
 // writeKeySource is the client's write key: a fixed string, or a function
-// called for each send. Concurrent sends share one running call; once it
-// returns its answer is not reused, so the next send calls the function again.
+// called for each send. Concurrent sends share one running call (calls after
+// an HTTP 401 share their own); once it returns its answer is not reused, so
+// the next send calls the function again.
 type writeKeySource struct {
 	static  string
 	fn      WriteKeyFunc
@@ -74,6 +77,10 @@ type writeKeySource struct {
 
 	mu      sync.Mutex
 	running *keyCall
+	// runningRejected is a call made after an HTTP 401 (KeyRejected). It is
+	// kept apart so a send that needs a fresh key never joins an ordinary
+	// call, which a caching function may answer with the rejected key.
+	runningRejected *keyCall
 }
 
 func newWriteKeySource(static string, fn WriteKeyFunc) *writeKeySource {
@@ -107,13 +114,18 @@ func (s *writeKeySource) resolve(ctx context.Context) (string, error) {
 }
 
 func (s *writeKeySource) shared(ctx context.Context) *keyCall {
+	rejected := keyctx.Rejected(ctx)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.running != nil {
-		return s.running
+	slot := &s.running
+	if rejected {
+		slot = &s.runningRejected
 	}
-	call := &keyCall{done: make(chan struct{})}
-	s.running = call
+	if *slot != nil {
+		return *slot
+	}
+	call := &keyCall{done: make(chan struct{}), rejected: rejected}
+	*slot = call
 	go s.run(ctx, call)
 	return call
 }
@@ -146,8 +158,11 @@ func (s *writeKeySource) run(parent context.Context, call *keyCall) {
 
 func (s *writeKeySource) release(call *keyCall) {
 	s.mu.Lock()
-	if s.running == call {
+	switch call {
+	case s.running:
 		s.running = nil
+	case s.runningRejected:
+		s.runningRejected = nil
 	}
 	s.mu.Unlock()
 }

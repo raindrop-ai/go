@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/raindrop-ai/go/internal/keyctx"
 )
 
 type authRecord struct {
@@ -410,5 +412,34 @@ func TestWriteKeySourceFailures(t *testing.T) {
 				t.Fatalf("error %q should contain %q and no secret", err.Error(), tt.want)
 			}
 		})
+	}
+}
+
+func TestARejectedSendDoesNotJoinAnOrdinaryCall(t *testing.T) {
+	inOrdinary := make(chan struct{})
+	release := make(chan struct{})
+	source := newWriteKeySource("", func(ctx context.Context) (string, error) {
+		if KeyRejected(ctx) {
+			return "tok_fresh", nil
+		}
+		close(inOrdinary)
+		<-release
+		return "tok_cached", nil
+	})
+
+	ordinary := make(chan string, 1)
+	go func() {
+		key, _ := source.resolve(context.Background())
+		ordinary <- key
+	}()
+	<-inOrdinary
+
+	key, err := source.resolve(keyctx.WithRejected(context.Background()))
+	if err != nil || key != "tok_fresh" {
+		t.Fatalf("a send after a 401 must get its own call while an ordinary one runs, got %q %v", key, err)
+	}
+	close(release)
+	if key := <-ordinary; key != "tok_cached" {
+		t.Fatalf("the ordinary call should finish on its own, got %q", key)
 	}
 }
