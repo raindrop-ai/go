@@ -11,6 +11,7 @@ type Option func(*config) error
 
 type config struct {
 	writeKey             string
+	writeKeyFunc         WriteKeyFunc
 	endpoint             string
 	projectID            string
 	localWorkshop        LocalWorkshopConfig
@@ -94,9 +95,34 @@ func WithAppGitDisabled() Option {
 	}
 }
 
+// WithWriteKey sets the Raindrop write key. It replaces any WithWriteKeyFunc.
 func WithWriteKey(writeKey string) Option {
 	return func(cfg *config) error {
 		cfg.writeKey = writeKey
+		cfg.writeKeyFunc = nil
+		return nil
+	}
+}
+
+// WithWriteKeyFunc sets a function that returns the write key, called before
+// each request, retries included. Use it for short-lived tokens, such as a Vercel Marketplace
+// resource token from vercel.IntegrationToken. Concurrent sends share one
+// call; the call made after an HTTP 401 runs on its own and can overlap one,
+// so the function must be safe for concurrent use. When the function returns
+// an error or an empty key, returns a key an
+// HTTP header cannot carry, panics, or runs past 10 seconds, that send is
+// dropped and a rate-limited warning names the error's type and code, never
+// its message. After an HTTP 401 the function is called once more, with
+// KeyRejected(ctx) true, and the payload resent if the key changed. The local
+// Workshop mirror gets no key from it. It replaces any WithWriteKey; nil is
+// ignored.
+func WithWriteKeyFunc(fn WriteKeyFunc) Option {
+	return func(cfg *config) error {
+		if fn == nil {
+			return nil
+		}
+		cfg.writeKeyFunc = fn
+		cfg.writeKey = ""
 		return nil
 	}
 }

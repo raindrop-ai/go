@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/raindrop-ai/go/internal/keyctx"
 )
 
 // Outbound HTTP bounds: telemetry must never wedge the host app. Every
@@ -65,7 +67,7 @@ func normalizeProjectID(raw string, logger *slog.Logger) string {
 type retryingHTTPClient struct {
 	baseURL        string
 	localBaseURL   string
-	writeKey       string
+	keys           *writeKeySource
 	projectID      string
 	client         *http.Client
 	localClient    *http.Client
@@ -108,11 +110,17 @@ func isUnsent(err error) bool {
 	return errors.As(err, &unsent)
 }
 
-// isPermanentRejection reports whether err is a non-retryable HTTP status:
-// ingest received the payload and rejected it for good.
+// isPermanentRejection reports whether err means resending is pointless: a
+// non-retryable HTTP status (ingest received the payload and rejected it for
+// good), or a write key function that gave no key. Both are already warned
+// about, and the payload is dropped.
 func isPermanentRejection(err error) bool {
 	var statusErr *httpStatusError
-	return errors.As(err, &statusErr) && !isRetryableStatus(statusErr.StatusCode)
+	if errors.As(err, &statusErr) && !isRetryableStatus(statusErr.StatusCode) {
+		return true
+	}
+	var keyErr *writeKeyError
+	return errors.As(err, &keyErr)
 }
 
 type httpStatusError struct {
@@ -137,7 +145,7 @@ func newRetryingHTTPClient(cfg config, localBaseURL string) *retryingHTTPClient 
 	return &retryingHTTPClient{
 		baseURL:        cfg.endpoint,
 		localBaseURL:   localBaseURL,
-		writeKey:       cfg.writeKey,
+		keys:           newWriteKeySource(cfg.writeKey, cfg.writeKeyFunc),
 		projectID:      cfg.projectID,
 		client:         cfg.httpClient,
 		localClient:    localClient,
@@ -164,12 +172,16 @@ func (c *retryingHTTPClient) postJSON(ctx context.Context, path string, body any
 
 	c.postLocalMirror(ctx, path, payload)
 
-	if c.writeKey == "" {
+	if !c.keys.configured() {
 		return nil
 	}
 
 	url := c.baseURL + strings.TrimPrefix(path, "/")
 	var lastErr error
+	refreshed := false
+	// nextKey is the key to use for the next attempt instead of asking again:
+	// the fresh one a key function returned after a 401.
+	nextKey := ""
 
 	for attempt := 1; attempt <= c.maxAttempts; attempt++ {
 		if attempt > 1 {
@@ -187,17 +199,74 @@ func (c *retryingHTTPClient) postJSON(ctx context.Context, path string, body any
 			return &unsentError{cause: err}
 		}
 
-		done, err := c.postOnce(ctx, path, url, payload)
-		if done {
-			return err
+		// Each attempt, retries included, carries the key as of when it is
+		// sent: a key function's token may have rotated during a pause.
+		key := nextKey
+		nextKey = ""
+		if key == "" {
+			var err error
+			if key, err = c.keys.resolve(ctx); err != nil {
+				c.warnKeyFailure(err)
+				return err
+			}
 		}
-		lastErr = err
+
+		done, err := c.postOnce(ctx, path, url, payload, key)
+		if !done {
+			lastErr = err
+			continue
+		}
+		if !refreshed && c.keys.fn != nil && c.maxAttempts > 1 && isUnauthorized(err) {
+			// A key function's token may have been revoked or expired:
+			// ask once more and resend with a different key.
+			refreshed = true
+			fresh, keyErr := c.keys.resolve(keyctx.WithRejected(ctx))
+			if keyErr != nil {
+				c.warnKeyFailure(keyErr)
+				return keyErr
+			}
+			if fresh != key {
+				c.debugLog("HTTP 401; resending with a new key from the write key function", "route", path)
+				nextKey = fresh
+				lastErr = nil
+				attempt = 0
+				continue
+			}
+		}
+		c.warnRejected(path, err)
+		return err
 	}
 
 	if lastErr != nil {
 		return lastErr
 	}
 	return nil
+}
+
+// warnKeyFailure warns once per interval when the write key function gave no
+// key. Running out of time while waiting for it is not a failure: the payload
+// stays queued.
+func (c *retryingHTTPClient) warnKeyFailure(err error) {
+	var keyErr *writeKeyError
+	if errors.As(err, &keyErr) {
+		c.warnings.warn(c.logger, "write_key_func.failed",
+			"raindrop: "+keyErr.reason+"; dropping this send (the next send calls it again)")
+	}
+}
+
+// warnRejected warns about a payload ingest rejected for good.
+func (c *retryingHTTPClient) warnRejected(path string, err error) {
+	var statusErr *httpStatusError
+	if errors.As(err, &statusErr) && !isRetryableStatus(statusErr.StatusCode) {
+		c.warnings.warn(c.logger, path+".rejected",
+			"raindrop: ingest rejected the payload (permanent); dropping it",
+			"route", path, "status", statusErr.StatusCode, "body", statusErr.Body)
+	}
+}
+
+func isUnauthorized(err error) bool {
+	var statusErr *httpStatusError
+	return errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusUnauthorized
 }
 
 // waitForPause holds a send until an overload pause ends, bounded by ctx.
@@ -233,7 +302,7 @@ func isRetryableStatus(statusCode int) bool {
 // postOnce performs a single POST attempt. done reports whether the retry
 // loop should stop (success, permanent failure, or caller context done);
 // when done is false the returned error is the retryable lastErr.
-func (c *retryingHTTPClient) postOnce(ctx context.Context, path, url string, payload []byte) (done bool, err error) {
+func (c *retryingHTTPClient) postOnce(ctx context.Context, path, url string, payload []byte, key string) (done bool, err error) {
 	// Bound the attempt even when the configured http.Client carries no
 	// Timeout (the zero value is unbounded — a stalled connection would hang
 	// the flush goroutine, and Close, forever). context deadlines compose,
@@ -249,7 +318,7 @@ func (c *retryingHTTPClient) postOnce(ctx context.Context, path, url string, pay
 	if err != nil {
 		return true, err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.writeKey)
+	req.Header.Set("Authorization", "Bearer "+key)
 	req.Header.Set("Content-Type", "application/json")
 	c.setProjectIDHeader(req)
 
@@ -282,9 +351,6 @@ func (c *retryingHTTPClient) postOnce(ctx context.Context, path, url string, pay
 
 	c.notePause(resp.StatusCode, statusErr.RetryAfter)
 	if !isRetryableStatus(resp.StatusCode) {
-		c.warnings.warn(c.logger, path+".rejected",
-			"raindrop: ingest rejected the payload (permanent); dropping it",
-			"route", path, "status", resp.StatusCode, "body", statusErr.Body)
 		return true, statusErr
 	}
 
@@ -303,7 +369,7 @@ func (c *retryingHTTPClient) postLocalMirror(ctx context.Context, path string, p
 		return
 	}
 	if ctx.Err() != nil {
-		c.debugMirror("local mirror skipped: context done", "error", ctx.Err())
+		c.debugLog("local mirror skipped: context done", "error", ctx.Err())
 		return
 	}
 	// Detach from the caller's cancellation but keep its deadline.
@@ -316,26 +382,28 @@ func (c *retryingHTTPClient) postLocalMirror(ctx context.Context, path string, p
 	url := c.localBaseURL + strings.TrimPrefix(path, "/")
 	req, err := http.NewRequestWithContext(mirrorCtx, http.MethodPost, url, bytes.NewReader(payload))
 	if err != nil {
-		c.debugMirror("build local mirror request failed", "error", err)
+		c.debugLog("build local mirror request failed", "error", err)
 		return
 	}
-	if c.writeKey != "" {
-		req.Header.Set("Authorization", "Bearer "+c.writeKey)
+	// A key function's tokens are for ingest; the local mirror gets only a
+	// fixed key.
+	if c.keys.static != "" {
+		req.Header.Set("Authorization", "Bearer "+c.keys.static)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	c.setProjectIDHeader(req)
 	resp, err := c.localClient.Do(req)
 	if err != nil {
-		c.debugMirror("local mirror POST failed", "error", err, "url", url)
+		c.debugLog("local mirror POST failed", "error", err, "url", url)
 		return
 	}
 	if resp.StatusCode >= 400 {
-		c.debugMirror("local mirror POST returned non-2xx", "status", resp.StatusCode, "url", url)
+		c.debugLog("local mirror POST returned non-2xx", "status", resp.StatusCode, "url", url)
 	}
 	_ = resp.Body.Close()
 }
 
-func (c *retryingHTTPClient) debugMirror(msg string, args ...any) {
+func (c *retryingHTTPClient) debugLog(msg string, args ...any) {
 	if !c.debug || c.logger == nil {
 		return
 	}

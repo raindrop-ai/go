@@ -30,6 +30,7 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	raindrop "github.com/raindrop-ai/go"
@@ -79,6 +80,9 @@ var (
 		// `wait`: sleep without an SDK call, so background delivery is
 		// observable without an explicit flush.
 		"timing.wait",
+		// init.write_key_function -> WithWriteKeyFunc, and set_write_key
+		// changes what that function returns (CONTRACT 18).
+		"auth.write_key_function",
 	}
 	notApplicable = []string{"wrapper.capture"}
 	// A not_applicable claim must argue "not fixable" (README policy).
@@ -116,6 +120,49 @@ type driver struct {
 	interaction *raindrop.Interaction
 	// carriers holds dispatch_subagent carriers by child event id.
 	carriers map[string]map[string]string
+	// keyFunc is the write-key function from init.write_key_function, if any.
+	keyFunc *scriptedKey
+}
+
+// scriptedKey is the write-key function a scenario controls: it returns
+// token, or an error while failing, until set_write_key changes that.
+type scriptedKey struct {
+	mu      sync.Mutex
+	token   string
+	failing bool
+}
+
+func (k *scriptedKey) WriteKey(context.Context) (string, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.failing {
+		return "", errors.New("scripted write key function failure")
+	}
+	return k.token, nil
+}
+
+// set applies {token} or {throws: true} (exactly one) from the step args.
+func (k *scriptedKey) set(args map[string]any, step string) error {
+	token, hasToken := args["token"]
+	throws, hasThrows := args["throws"]
+	if hasToken == hasThrows {
+		return fmt.Errorf("%s: exactly one of \"token\" or \"throws\" is required", step)
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if hasThrows {
+		if b, ok := throws.(bool); !ok || !b {
+			return fmt.Errorf("%s: \"throws\" must be true, got %v", step, throws)
+		}
+		k.failing = true
+		return nil
+	}
+	text, ok := token.(string)
+	if !ok || strings.TrimSpace(text) == "" {
+		return fmt.Errorf("%s: \"token\" must be a non-empty string, got %v", step, token)
+	}
+	k.token, k.failing = text, false
+	return nil
 }
 
 // cleanArgs drops the reserved `max_ms` timing arg (handled by the runner,
@@ -262,6 +309,8 @@ func (d *driver) execute(ctx context.Context, name string, args map[string]any) 
 		return d.stepClose()
 	case "wait":
 		return stepWait(args)
+	case "set_write_key":
+		return d.stepSetWriteKey(args)
 	default:
 		return errUnsupported{step: name}
 	}
@@ -285,6 +334,19 @@ func (d *driver) stepInit(args map[string]any) error {
 		// The harness measures the SDK↔sink exchange alone; a locally running
 		// Workshop daemon must not be probed or dual-shipped to.
 		raindrop.WithDisableLocalWorkshop(),
+	}
+	if raw, ok := args["write_key_function"]; ok {
+		spec, ok := raw.(map[string]any)
+		if !ok {
+			return fmt.Errorf("init: arg \"write_key_function\": expected object, got %T", raw)
+		}
+		key := &scriptedKey{}
+		if err := key.set(spec, "init.write_key_function"); err != nil {
+			return err
+		}
+		d.keyFunc = key
+		// Replaces the WithWriteKey above: every send asks the function.
+		opts = append(opts, raindrop.WithWriteKeyFunc(key.WriteKey))
 	}
 	appGitOption, err := appGitArg(args)
 	if err != nil {
@@ -317,6 +379,23 @@ func (d *driver) stepInit(args map[string]any) error {
 	}
 	d.client = client
 	return nil
+}
+
+// stepSetWriteKey changes what init.write_key_function's function returns
+// from now on: a token rotation the scenario controls.
+func (d *driver) stepSetWriteKey(args map[string]any) error {
+	if _, err := d.requireClient(); err != nil {
+		return err
+	}
+	if d.keyFunc == nil {
+		return errors.New("set_write_key: init had no write_key_function")
+	}
+	if handle, err := stringArg(args, "client"); err != nil {
+		return err
+	} else if handle != "" && handle != "default" {
+		return fmt.Errorf("set_write_key: unknown client %q", handle)
+	}
+	return d.keyFunc.set(args, "set_write_key")
 }
 
 func appGitArg(args map[string]any) (raindrop.Option, error) {
