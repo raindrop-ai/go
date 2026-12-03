@@ -71,7 +71,7 @@ concurrency:
 env:
   # invisible-tools/raindrop-sdk-harness — see "Harness pin" in the header.
   HARNESS_REPO: invisible-tools/raindrop-sdk-harness
-  HARNESS_REF: cfde4040bd9926c03f24241d8fe7d790c84d24e6 # raindrop-sdk-harness: write-key-function scenarios (contract §18); move to their merge commit once merged
+  HARNESS_REF: 8f24dd779c4bfb88105736139ea1b1cec2db4c11 # raindrop-sdk-harness main (write-key-function scenarios merge commit)
   SERVER_URL: http://127.0.0.1:8787
   # Driver binary produced by `go build -o conformance/driver ./conformance`
   # (conformance/ is a stdlib-only package inside this module, so the driver
