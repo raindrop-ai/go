@@ -11,8 +11,8 @@ import (
 	"github.com/raindrop-ai/go/internal/keyctx"
 )
 
-// WriteKeyFunc returns the write key for one send. The SDK calls it before
-// each send and keeps nothing it returns, so it suits short-lived tokens that
+// WriteKeyFunc returns the write key for one request. The SDK calls it before
+// each request, retries included, and keeps nothing it returns, so it suits short-lived tokens that
 // the function caches and refreshes itself, such as Vercel Marketplace
 // resource tokens from vercel.IntegrationToken. ctx carries the values of the
 // send's context (not its cancellation) and ends after 10 seconds. It must be

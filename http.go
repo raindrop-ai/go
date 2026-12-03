@@ -176,15 +176,12 @@ func (c *retryingHTTPClient) postJSON(ctx context.Context, path string, body any
 		return nil
 	}
 
-	key, err := c.keys.resolve(ctx)
-	if err != nil {
-		c.warnKeyFailure(err)
-		return err
-	}
-
 	url := c.baseURL + strings.TrimPrefix(path, "/")
 	var lastErr error
 	refreshed := false
+	// nextKey is the key to use for the next attempt instead of asking again:
+	// the fresh one a key function returned after a 401.
+	nextKey := ""
 
 	for attempt := 1; attempt <= c.maxAttempts; attempt++ {
 		if attempt > 1 {
@@ -200,6 +197,18 @@ func (c *retryingHTTPClient) postJSON(ctx context.Context, path string, body any
 		}
 		if err := ctx.Err(); err != nil {
 			return &unsentError{cause: err}
+		}
+
+		// Each attempt, retries included, carries the key as of when it is
+		// sent: a key function's token may have rotated during a pause.
+		key := nextKey
+		nextKey = ""
+		if key == "" {
+			var err error
+			if key, err = c.keys.resolve(ctx); err != nil {
+				c.warnKeyFailure(err)
+				return err
+			}
 		}
 
 		done, err := c.postOnce(ctx, path, url, payload, key)
@@ -218,7 +227,7 @@ func (c *retryingHTTPClient) postJSON(ctx context.Context, path string, body any
 			}
 			if fresh != key {
 				c.debugLog("HTTP 401; resending with a new key from the write key function", "route", path)
-				key = fresh
+				nextKey = fresh
 				lastErr = nil
 				attempt = 0
 				continue

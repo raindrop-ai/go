@@ -105,7 +105,7 @@ func WithWriteKey(writeKey string) Option {
 }
 
 // WithWriteKeyFunc sets a function that returns the write key, called before
-// each send. Use it for short-lived tokens, such as a Vercel Marketplace
+// each request, retries included. Use it for short-lived tokens, such as a Vercel Marketplace
 // resource token from vercel.IntegrationToken. Concurrent sends share one
 // call; the call made after an HTTP 401 runs on its own and can overlap one,
 // so the function must be safe for concurrent use. When the function returns

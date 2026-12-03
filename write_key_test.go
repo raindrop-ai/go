@@ -443,3 +443,63 @@ func TestARejectedSendDoesNotJoinAnOrdinaryCall(t *testing.T) {
 		t.Fatalf("the ordinary call should finish on its own, got %q", key)
 	}
 }
+
+func TestWriteKeyFuncRetryCarriesTheKeyAsOfTheRetry(t *testing.T) {
+	var key atomic.Value
+	key.Store("tok_a")
+	var first atomic.Bool
+	server, snapshot := newAuthRecordingServer(t, func(string) int {
+		if first.CompareAndSwap(false, true) {
+			// The token rotates while the retry waits.
+			key.Store("tok_b")
+			return http.StatusServiceUnavailable
+		}
+		return http.StatusOK
+	})
+	defer server.Close()
+
+	client := newTestClient(t, server.URL+"/", WithWriteKeyFunc(func(context.Context) (string, error) {
+		return key.Load().(string), nil
+	}))
+	defer func() { _ = client.Close() }()
+	client.transport.baseDelay = time.Millisecond
+	client.transport.jitterFraction = 0
+
+	ctx := context.Background()
+	if err := client.Identify(ctx, User{UserID: "u"}); err != nil {
+		t.Fatalf("identify: %v", err)
+	}
+	if err := client.Flush(ctx); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	records := snapshot()
+	if len(records) != 2 || records[0].auth != "Bearer tok_a" || records[1].auth != "Bearer tok_b" {
+		t.Fatalf("the retry should carry the key as of the retry, got %#v", records)
+	}
+}
+
+func TestStaticKeyRetriesUnchanged(t *testing.T) {
+	var first atomic.Bool
+	server, snapshot := newAuthRecordingServer(t, func(string) int {
+		if first.CompareAndSwap(false, true) {
+			return http.StatusServiceUnavailable
+		}
+		return http.StatusOK
+	})
+	defer server.Close()
+	client := newTestClient(t, server.URL+"/")
+	defer func() { _ = client.Close() }()
+	client.transport.baseDelay = time.Millisecond
+
+	ctx := context.Background()
+	if err := client.Identify(ctx, User{UserID: "u"}); err != nil {
+		t.Fatalf("identify: %v", err)
+	}
+	if err := client.Flush(ctx); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	records := snapshot()
+	if len(records) != 2 || records[0].auth != "Bearer rk_test" || records[1].auth != "Bearer rk_test" {
+		t.Fatalf("a static key should be sent on every attempt, got %#v", records)
+	}
+}
